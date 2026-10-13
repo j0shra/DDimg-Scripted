@@ -1,6 +1,6 @@
 # ddimg
 
-An interactive Bash wrapper around `ddrescue` that guides you through imaging a failing or healthy drive with minimal manual command construction.
+A Bash wrapper around `ddrescue` that guides you through imaging a failing or healthy drive with minimal manual command construction. It is interactive by default, and every prompt can also be pre-answered with a flag or environment variable so scripts and agents can drive it without a TTY.
 
 ---
 
@@ -20,15 +20,22 @@ An interactive Bash wrapper around `ddrescue` that guides you through imaging a 
    - Custom name (auto-increments if it already exists)
    - Resume/re-attempt an existing folder — scans for folders containing a prior `image.img` or `recovery.map`, or lets you type a path manually. No auto-increment; reuses whatever is already there.
 
-5. **Imaging profile** — Five ddrescue strategies. **Every profile applies `-c 2048` (1 MiB reads)** — see note below — and the dying/failing profiles add `-O` (reopen-on-error) so a flaky USB bridge recovers instead of aborting the run:
+5. **Imaging profile** — Five ddrescue strategies. **Every profile applies `-d` (direct disc access) and `-c 2048` (1 MiB reads)** — see notes below — and the dying/failing profiles add `-O` (reopen-on-error) so a flaky USB bridge recovers instead of aborting the run:
 
    | # | Profile | Description |
    |---|---------|-------------|
-   | 1 | **Normal** | Pass 1: `-n` (no scrape). Pass 2: `-r3` (3 retries). Optional Pass 3: `-d -r3` (direct I/O). Balanced default. |
+   | 1 | **Normal** | Pass 1: `-n` (no scrape). Pass 2: `-r3` (3 retries). Optional Pass 3: `-r3`. Balanced default. |
    | 2 | **Dying-Triage** | Pass 1: `-n -O`. Pass 2: `-n -R -O` (reverse). Forward then reverse pass; reopens on error. Avoids prolonged retries on a rapidly dying disk. |
-   | 3 | **Aggressive** | Pass 1: `-n`. Pass 2: `-r7`. Pass 3: `-d -r7`. More retries for a drive that is degraded but stable. |
+   | 3 | **Aggressive** | Pass 1: `-n`. Pass 2: `-r7`. Pass 3: `-r7`. More retries for a drive that is degraded but stable. |
    | 4 | **SeverelyFailing-HangProne** | Pass 1 & 2 both use `-O --min-read-rate=64KiB --skip-size=1MiB,64MiB --timeout=8`. Skips and times out on slow zones to avoid indefinite hangs on a drive that stalls. |
-   | 5 | **DeadHead-Auto** | Pass 1: `-n -O --min-read-rate=0 --timeout=5m`. Pass 2: same, reversed (`-R`). Optional Pass 3: `-d -O -r1 --timeout=10m`. Requires **ddrescue 1.30+**. See below. |
+   | 5 | **DeadHead-Auto** | Pass 1: `-n -O --min-read-rate=0 --timeout=5m`. Pass 2: same, reversed (`-R`). Optional Pass 3: `-O -r1 --timeout=10m`. Requires **ddrescue 1.30+**. See below. |
+
+   ### `-d` — direct disc access on every pass
+
+   Without `-d` the kernel's readahead merges ddrescue's reads into much larger
+   commands, so one marginal sector fails a whole readahead window instead of one
+   cluster, and the page cache reports the error for the whole window — good
+   sectors get marked bad and are then skipped. `-d` (O_DIRECT) avoids both.
 
    ### `-c 2048` — the throughput flag every profile now uses
 
@@ -39,6 +46,17 @@ An interactive Bash wrapper around `ddrescue` that guides you through imaging a 
    dying drive that is the difference between a feasible image and one that would
    take days. It does not reduce what is recovered: ddrescue still refines bad
    clusters at hardware-sector granularity during trimming and scraping.
+   Override with `--cluster-size N` (try 16–64 on scattered-defect media, where
+   one bad sector fails the whole read).
+
+   ### Destination protection
+
+   ddimg refuses to write recovery output to the OS / internal system disk. A
+   disk is protected if it backs a system mount (`/`, `/boot`, `/home`, swap, …)
+   or its serial is listed in `/etc/ddimg/internal-serials` or
+   `~/.config/ddimg/internal-serials`. The check runs against the device the
+   file will actually land on, so a silently failed mount cannot redirect the
+   image onto the OS disk. `DDIMG_ALLOW_INTERNAL=1` overrides it as a last resort.
 
    ### Destination space check
 
@@ -81,6 +99,8 @@ The following commands must be present on your system:
 ```
 ddrescue  lsblk  mount  umount  mountpoint  findmnt  date  find  sort  awk  sed  df  blockdev
 ```
+
+Optional: `smartctl` (smartmontools) for the SMART and temperature checks, and `photorec` (testdisk) for `--carve`.
 
 On Debian/Ubuntu:
 
@@ -186,7 +206,33 @@ Just run:
 sudo ddimg
 ```
 
-The script is fully interactive — no flags or arguments needed. Follow the prompts.
+With no flags the script is fully interactive — follow the prompts.
+
+### Non-interactive use
+
+Every prompt can be pre-answered with a flag or a `DDIMG_*` environment variable:
+
+```bash
+# image a drive by serial into an already-mounted recovery drive
+sudo ddimg --non-interactive --source WD-WX12A34B56C7 \
+     --dest-dir /media/$USER/recovery/case42 --profile triage
+
+# preview the resolved plan without imaging
+sudo ddimg --non-interactive --source /dev/sdc --dest-dir /mnt/rec --dry-run
+```
+
+Selecting the source by **serial** is safer than by `/dev/sdX`, since letters move between reboots and port changes; `--assert-serial` aborts if the resolved source does not match.
+
+Other things the flags control:
+
+- **`--stop-at-percent`** (default 95) — stop after any pass once that much is rescued, so you can review the image before spending hours on the last few MB.
+- **`--passes`** — run at most 1, 2 or 3 passes (default 2).
+- **`--offset`** — start imaging at a byte offset through a read-only loop device, to skip a zone that keeps killing the drive.
+- **`--auto-map-repair`** — after a bus death, reset blocks ddrescue wrongly marked bad back to non-tried so the next pass retries them.
+- **SMART and temperature guard** — prints key SMART attributes and pauses between passes above `--max-temp` (default 50 °C). `--skip-smart` avoids SMART commands on USB bridges that hang on them.
+- **`--carve <type|all>`** — run `photorec` on the finished image (never on the drive) and sort the output into `<recovery>/carved`.
+
+Run `ddimg --help` for the full list of flags and environment variables.
 
 ---
 

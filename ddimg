@@ -29,6 +29,260 @@ for c in "${require_cmds[@]}"; do
 done
 
 # =========================================================================
+# NON-INTERACTIVE MODE
+# Every prompt below can be pre-answered with a flag or an env var, so an
+# agent, cron job, or batch script can drive ddimg without a TTY.
+# Run `ddimg --help` for the full list. Nothing here changes interactive
+# behaviour: with no flags, ddimg prompts exactly as it always has.
+# =========================================================================
+NONINTERACTIVE=0
+DRY_RUN=0
+OPT_SOURCE=""        # /dev/sdX, /dev/sdXN, or a SERIAL (safer: letters move)
+OPT_DEST=""          # destination PARTITION device to mount at $MNT
+OPT_DEST_DIR=""      # OR: an already-mounted directory to write into
+OPT_NAME=""          # recovery folder name
+OPT_RECOVERY_MODE="" # default|timestamp|custom|resume
+OPT_RESUME_DIR=""    # folder to resume (implies recovery-mode=resume)
+OPT_PROFILE=""       # 1..5 or normal|triage|aggressive|hangprone|deadhead
+OPT_PASSES=""        # how many passes to run: 1, 2 or 3
+OPT_ASSERT_SERIAL=""   # abort unless resolved source has this serial
+OPT_MNT=""           # override mountpoint (default /mnt/backupdrive)
+ASSUME_YES=0
+ALLOW_SMALL_DEST=0
+UNMOUNT_CONFLICTS=0
+UNMOUNT_WHEN_DONE=0
+STOP_AT_PERCENT="${DDIMG_STOP_AT_PERCENT:-95}"
+CLUSTER_SIZE="${DDIMG_CLUSTER_SIZE:-2048}"   # ddrescue -c, in 512B sectors (2048 = 1 MiB)
+AUTO_MAP_REPAIR=0
+MAP_REPAIR_THRESHOLD_CPCT="${DDIMG_MAP_REPAIR_THRESHOLD:-500}"   # centi-% (500 = 5%)
+TEMP_GUARD=1
+MAX_TEMP="${DDIMG_MAX_TEMP:-50}"
+COOL_TO="${DDIMG_COOL_TO:-45}"
+TEMP_MAX_WAIT="${DDIMG_TEMP_MAX_WAIT:-1800}"
+ABORT_EXIT=1
+OPT_OFFSET=""          # image starting at this byte offset via a loop device
+SRC_DEV_UNDERLYING=""  # in --offset mode, the real disk behind the loop device
+OPT_CARVE=""           # run photorec on the finished image: a type, or "all"
+LOOP_CLEANUP=""        # loop device to detach on exit
+
+usage() {
+  cat <<'USAGE'
+ddimg - ddrescue imaging helper (interactive by default)
+
+NON-INTERACTIVE USAGE
+  ddimg --non-interactive --source <dev|serial> (--dest-dir <path> | --dest <part>) [options]
+
+SELECTION
+  --source <dev|serial>   Source: /dev/sdc, /dev/sdc1, or a drive SERIAL.
+                          A SERIAL is safer - /dev/ letters move between reboots
+                          and port changes. A partition path images that partition.
+  --assert-serial <serial>
+                          Abort unless the resolved source has this serial.
+                          Cheap insurance against imaging the wrong disk.
+  --dest-dir <path>       Write into an ALREADY-MOUNTED directory (e.g. a udisks
+                          mount under /media/...). Skips ddimg's mount handling.
+  --dest <partition>      Destination partition to mount at the mountpoint.
+  --mnt <path>            Mountpoint to use with --dest (default /mnt/backupdrive).
+
+RECOVERY FOLDER
+  --recovery-mode <m>     default | timestamp | custom | resume   (default: default)
+  --name <name>           Folder name for --recovery-mode=custom.
+  --resume <dir>          Resume this existing folder (implies resume mode).
+
+IMAGING
+  --profile <p>           1|normal  2|triage  3|aggressive
+                          4|hangprone  5|deadhead        (default: 1)
+  --passes <n>            Run at most n passes: 1, 2, or 3 (default: 2).
+  --stop-at-percent <n>   Stop after any pass once rescued >= n%. Default 95.
+                          Set 0 to disable. Rationale: past ~95% the remaining
+                          work costs hours and drive life for a few MB; the
+                          operator should review what came back before chasing it.
+  --offset <bytes>        Start imaging at this byte offset, via a read-only loop
+                          device. Use to skip a zone that keeps killing the drive,
+                          or to keep an NTFS destination writing sequentially from
+                          byte 0. The offset is recorded in notes.txt - you need
+                          it to reassemble the image.
+
+AFTER A FAULT
+  --auto-map-repair       After a bus death ddrescue marks huge regions "bad" that
+                          are really just unreachable, and they are then skipped
+                          forever. If unreadable area jumps in one pass, rewrite
+                          those blocks to non-tried so the next pass retries them.
+                          Interactive runs are asked; this does it automatically.
+  --map-repair-threshold <pct>
+                          Jump size that triggers the above (default 5).
+  --cluster-size N        ddrescue -c, in 512-byte sectors (default 2048 = 1 MiB).
+                          Lower it (16-64) on scattered-defect media: one bad
+                          sector fails the WHOLE read, so a large -c reports
+                          mostly-good ground as dead.
+  --skip-smart            Issue NO SMART/ATA-passthrough commands on the source.
+                          Use for USB bridges that hang smartctl in D-state
+                          (e.g. Innostor IS611 1f75:0611). Without it ddimg
+                          probes once and latches passthrough off on failure.
+  --no-abort-exit         Do not stop when a pass rescues 0% with bad-sector ~0
+                          (the ABRT "drive is refusing commands" signature).
+
+HEAT
+  --max-temp <C>          Pause between passes above this (default 50).
+  --no-temp-guard         Never pause for temperature.
+
+CARVING
+  --carve <type|all>      After imaging, run photorec on the IMAGE (never on the
+                          drive) and size-triage the output into <recovery>/carved.
+                          One type at a time (jpg, mov, ...) or "all" - photorec's
+                          /cmd parser only honours ONE ",<type>,enable" clause.
+
+BEHAVIOUR
+  --non-interactive, -y   Never prompt. Missing answers use documented defaults.
+  --yes                   Auto-confirm the "Proceed?" prompts.
+  --allow-small-dest      Continue even if the source is larger than free space.
+  --unmount-conflicts     Auto-unmount anything in the way of the destination.
+  --unmount-when-done     Unmount the destination after the final pass.
+  --dry-run               Print the resolved plan and exit without imaging.
+  --help, -h              This text.
+
+ENV EQUIVALENTS
+  DDIMG_SOURCE DDIMG_DEST DDIMG_DEST_DIR DDIMG_NAME DDIMG_RECOVERY_MODE
+  DDIMG_RESUME DDIMG_PROFILE DDIMG_PASSES DDIMG_STOP_AT_PERCENT DDIMG_MNT
+  DDIMG_NONINTERACTIVE=1 DDIMG_YES=1 DDIMG_DRY_RUN=1
+  DDIMG_ERC_DECISEC DDIMG_KERNEL_TIMEOUT DDIMG_SKIP_ERC
+  DDIMG_SKIP_SMART=1 DDIMG_SMART_TIMEOUT DDIMG_CLUSTER_SIZE
+  DDIMG_OFFSET DDIMG_CARVE DDIMG_MAX_TEMP DDIMG_COOL_TO DDIMG_TEMP_MAX_WAIT
+  DDIMG_MAP_REPAIR_THRESHOLD
+  DDIMG_ALLOW_INTERNAL=1   (override the internal-disk refusal; last resort)
+
+EXAMPLES
+  # image a drive by serial into an already-mounted recovery drive
+  ddimg --non-interactive --source WD-WX12A34B56C7 \
+        --dest-dir /media/$USER/recovery/case42 --profile triage
+
+  # preview only
+  ddimg --non-interactive --source /dev/sdc --dest-dir /mnt/rec --dry-run
+USAGE
+}
+
+# env defaults (flags win)
+OPT_SOURCE="${DDIMG_SOURCE:-}"
+OPT_DEST="${DDIMG_DEST:-}"
+OPT_DEST_DIR="${DDIMG_DEST_DIR:-}"
+OPT_NAME="${DDIMG_NAME:-}"
+OPT_RECOVERY_MODE="${DDIMG_RECOVERY_MODE:-}"
+OPT_RESUME_DIR="${DDIMG_RESUME:-}"
+OPT_PROFILE="${DDIMG_PROFILE:-}"
+OPT_PASSES="${DDIMG_PASSES:-}"
+OPT_MNT="${DDIMG_MNT:-}"
+OPT_OFFSET="${DDIMG_OFFSET:-}"
+OPT_CARVE="${DDIMG_CARVE:-}"
+[[ "${DDIMG_NONINTERACTIVE:-0}" == "1" ]] && NONINTERACTIVE=1
+[[ "${DDIMG_YES:-0}" == "1" ]] && ASSUME_YES=1
+[[ "${DDIMG_DRY_RUN:-0}" == "1" ]] && DRY_RUN=1
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --non-interactive) NONINTERACTIVE=1 ;;
+    -y|--yes)          ASSUME_YES=1; NONINTERACTIVE=1 ;;
+    --dry-run)         DRY_RUN=1; NONINTERACTIVE=1 ;;
+    --source)          OPT_SOURCE="${2:?--source needs a value}"; shift ;;
+    --assert-serial)   OPT_ASSERT_SERIAL="${2:?--assert-serial needs a value}"; shift ;;
+    --dest)            OPT_DEST="${2:?--dest needs a value}"; shift ;;
+    --dest-dir)        OPT_DEST_DIR="${2:?--dest-dir needs a value}"; shift ;;
+    --mnt)             OPT_MNT="${2:?--mnt needs a value}"; shift ;;
+    --name)            OPT_NAME="${2:?--name needs a value}"; shift ;;
+    --recovery-mode)   OPT_RECOVERY_MODE="${2:?--recovery-mode needs a value}"; shift ;;
+    --resume)          OPT_RESUME_DIR="${2:?--resume needs a value}"; OPT_RECOVERY_MODE="resume"; shift ;;
+    --profile)         OPT_PROFILE="${2:?--profile needs a value}"; shift ;;
+    --passes)          OPT_PASSES="${2:?--passes needs a value}"; shift ;;
+    --stop-at-percent) STOP_AT_PERCENT="${2:?--stop-at-percent needs a value}"; shift ;;
+    --auto-map-repair)   AUTO_MAP_REPAIR=1 ;;
+    --map-repair-threshold) MAP_REPAIR_THRESHOLD_CPCT="$(( ${2:?--map-repair-threshold needs a percent} * 100 ))"; shift ;;
+    --no-temp-guard)     TEMP_GUARD=0 ;;
+    --max-temp)          MAX_TEMP="${2:?--max-temp needs a value}"; shift ;;
+    --cluster-size)      CLUSTER_SIZE="$2"; shift ;;
+    --skip-smart)        DDIMG_SKIP_SMART=1 ;;
+    --no-abort-exit)     ABORT_EXIT=0 ;;
+    --offset)            OPT_OFFSET="${2:?--offset needs a byte offset}"; shift ;;
+    --carve)             OPT_CARVE="${2:?--carve needs a type (e.g. jpg) or \"all\"}"; shift ;;
+    --allow-small-dest)  ALLOW_SMALL_DEST=1 ;;
+    --unmount-conflicts) UNMOUNT_CONFLICTS=1 ;;
+    --unmount-when-done) UNMOUNT_WHEN_DONE=1 ;;
+    -h|--help)         usage; exit 0 ;;
+    *) echo "Unknown option: $1"; echo "Try: ddimg --help"; exit 1 ;;
+  esac
+  shift
+done
+
+# --- validate option values up front, before any prompting or side effects ---
+if [[ -n "$OPT_PASSES" && ! "$OPT_PASSES" =~ ^[123]$ ]]; then
+  echo "ERROR: --passes must be 1, 2 or 3 (got '$OPT_PASSES')"; exit 1
+fi
+if [[ ! "$STOP_AT_PERCENT" =~ ^[0-9]+$ ]] || (( STOP_AT_PERCENT > 100 )); then
+  echo "ERROR: --stop-at-percent must be an integer 0-100 (got '$STOP_AT_PERCENT')"; exit 1
+fi
+case "${OPT_PROFILE,,}" in
+  ""|1|normal|2|triage|3|aggressive|4|hangprone|5|deadhead) ;;
+  *) echo "ERROR: --profile must be 1..5 or normal|triage|aggressive|hangprone|deadhead"; exit 1 ;;
+esac
+case "${OPT_RECOVERY_MODE,,}" in
+  ""|default|timestamp|custom|resume) ;;
+  *) echo "ERROR: --recovery-mode must be default|timestamp|custom|resume"; exit 1 ;;
+esac
+if [[ -n "$OPT_DEST_DIR" && -n "$OPT_DEST" ]]; then
+  echo "ERROR: use either --dest-dir or --dest, not both."; exit 1
+fi
+if [[ -n "$OPT_OFFSET" && ! "$OPT_OFFSET" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: --offset must be a byte offset (integer), got '$OPT_OFFSET'"; exit 1
+fi
+if [[ ! "$MAX_TEMP" =~ ^[0-9]+$ ]] || (( MAX_TEMP < 20 || MAX_TEMP > 90 )); then
+  echo "ERROR: --max-temp must be 20-90 (got '$MAX_TEMP')"; exit 1
+fi
+if [[ -n "$OPT_CARVE" ]] && ! command -v photorec >/dev/null 2>&1; then
+  echo "ERROR: --carve needs photorec (apt install testdisk)"; exit 1
+fi
+
+# ask VARNAME "prompt" "preset" "default"
+# Interactive: prompts as before, falling back to "default" on empty input.
+# Non-interactive: uses "preset", else "default", and echoes what it chose so
+# the transcript still shows every decision.
+ask() {
+  local __var="$1" __prompt="$2" __preset="${3:-}" __default="${4:-}" __val
+  if (( NONINTERACTIVE )); then
+    __val="${__preset:-$__default}"
+    printf '%s%s   [non-interactive]\n' "$__prompt" "$__val"
+  else
+    read -rp "$__prompt" __val || true
+    __val="${__val:-$__default}"
+  fi
+  printf -v "$__var" '%s' "$__val"
+}
+
+# confirm "prompt" -> 0 if the operator said yes (or --yes was given)
+confirm() {
+  local __prompt="$1" __val
+  if (( NONINTERACTIVE )); then
+    if (( ASSUME_YES )); then printf '%syes   [non-interactive]\n' "$__prompt"; return 0; fi
+    printf '%sNO   [non-interactive; pass --yes to confirm]\n' "$__prompt"; return 1
+  fi
+  read -rp "$__prompt" __val || true
+  [[ "${__val,,}" == "yes" ]]
+}
+
+# Resolve a source spec that may be a device path OR a serial number.
+# Serials are the safe way to name a drive: /dev letters move on reboot,
+# re-plug, and port changes.
+resolve_source_spec() {
+  local spec="$1" name found=""
+  if [[ -b "$spec" ]]; then printf '%s' "$spec"; return 0; fi
+  while read -r name; do
+    [[ -n "$name" ]] || continue
+    if [[ "$(lsblk -ndo SERIAL "/dev/$name" 2>/dev/null | tr -d '[:space:]')" == "$spec" ]]; then
+      found="/dev/$name"; break
+    fi
+  done < <(lsblk -ndo NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}')
+  [[ -n "$found" ]] || return 1
+  printf '%s' "$found"
+}
+
+# =========================================================================
 # DESTINATION PROTECTION
 # Never write recovery output to the OS / internal system disk. Protected =
 #   (a) any disk backing a system mount (/, /boot, /home, swap, ...)
@@ -116,28 +370,95 @@ assert_external_dest() {  # arg: a path OR a block device; exits if on a protect
 
 echo "=== ddimg: ddrescue imaging helper ==="
 echo "Drives detected:"
-lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
+lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,MODEL,SERIAL
 
-echo
-read -rp "Enter SOURCE drive letter (failing disk), e.g., 'a' for /dev/sda: " SRC_LET
-read -rp "Enter DESTINATION drive letter (where the .img will be stored), e.g., 'b' for /dev/sdb1: " DST_LET
+MNT="${OPT_MNT:-/mnt/backupdrive}"
+USE_EXISTING_MOUNT=0
 
-SRC_DISK="/dev/sd${SRC_LET}"
-DST_PART="/dev/sd${DST_LET}1"   # assume partition 1 for destination
+# ---- SOURCE ----------------------------------------------------------------
+if [[ -n "$OPT_SOURCE" ]]; then
+  # Accepts a device path OR a serial. Serial is preferred: /dev letters move.
+  if ! SRC_RESOLVED="$(resolve_source_spec "$OPT_SOURCE")"; then
+    echo "ERROR: could not resolve source '$OPT_SOURCE' to a block device."
+    echo "Give a device path (/dev/sdc) or a drive serial (see SERIAL column above)."
+    exit 1
+  fi
+  SRC_DISK="$SRC_RESOLVED"
+else
+  echo
+  ask SRC_LET "Enter SOURCE drive letter (failing disk), e.g., 'a' for /dev/sda: " "" ""
+  [[ -n "$SRC_LET" ]] || { echo "ERROR: no source given."; exit 1; }
+  SRC_DISK="/dev/sd${SRC_LET}"
+fi
 
-# Validate devices
 if [[ ! -b "$SRC_DISK" ]]; then
-  echo "ERROR: Source disk $SRC_DISK not found."
+  echo "ERROR: Source device $SRC_DISK not found."
   exit 1
 fi
+
+# Record the source identity NOW and hold it. Re-verified before every pass:
+# a USB drive that re-letters mid-job must never silently become a different disk.
+# _base_disks yields nothing for loop/dm/md sources; fall back to the device
+# itself so identity capture never runs `lsblk /dev/` (which fails under set -e).
+SRC_BASE_DISK="$(_base_disks "$SRC_DISK" | head -n1 || true)"
+if [[ -n "$SRC_BASE_DISK" ]]; then SRC_IDENT_DEV="/dev/${SRC_BASE_DISK}"; else SRC_IDENT_DEV="$SRC_DISK"; fi
+SRC_MODEL="$(lsblk -ndo MODEL "$SRC_IDENT_DEV" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+SRC_SERIAL="$(lsblk -ndo SERIAL "$SRC_IDENT_DEV" 2>/dev/null | tr -d '[:space:]' || true)"
+echo
+echo "Source resolved: $SRC_DISK  (model='${SRC_MODEL:-?}' serial='${SRC_SERIAL:-?}')"
+
+if [[ -n "$OPT_ASSERT_SERIAL" && "$OPT_ASSERT_SERIAL" != "$SRC_SERIAL" ]]; then
+  echo "ERROR: --assert-serial mismatch."
+  echo "  expected: $OPT_ASSERT_SERIAL"
+  echo "  resolved: ${SRC_SERIAL:-<none>}  ($SRC_DISK)"
+  echo "Refusing to touch a disk that is not the one you named."
+  exit 1
+fi
+
+# ---- DESTINATION -----------------------------------------------------------
+if [[ -n "$OPT_DEST_DIR" ]]; then
+  # Destination is already mounted (e.g. a udisks mount under /media/...).
+  # Resolve the backing partition so the safety checks still apply.
+  USE_EXISTING_MOUNT=1
+  if ! (( DRY_RUN )); then
+    mkdir -p "$OPT_DEST_DIR" 2>/dev/null || sudo mkdir -p "$OPT_DEST_DIR"
+  fi
+  DST_PART="$(findmnt -no SOURCE --target "$OPT_DEST_DIR" 2>/dev/null || true)"
+  MNT="$(findmnt -no TARGET --target "$OPT_DEST_DIR" 2>/dev/null || true)"
+  if [[ -z "$DST_PART" || -z "$MNT" ]]; then
+    echo "ERROR: --dest-dir '$OPT_DEST_DIR' is not on any mounted filesystem."
+    exit 1
+  fi
+  # A path with nothing mounted resolves to / - which is the OS disk. Catch it here
+  # as well as in assert_external_dest, because the message is clearer.
+  # Honour the documented override, exactly as assert_external_dest does.
+  if [[ "$MNT" == "/" && "${DDIMG_ALLOW_INTERNAL:-0}" != "1" ]]; then
+    echo "ERROR: --dest-dir '$OPT_DEST_DIR' resolves to the ROOT filesystem ($DST_PART)."
+    echo "Nothing is mounted there - this is a stale/empty mountpoint directory."
+    echo "Mount the recovery drive first."
+    exit 1
+  elif [[ "$MNT" == "/" ]]; then
+    echo "WARNING: --dest-dir is on the ROOT filesystem; proceeding only because"
+    echo "         DDIMG_ALLOW_INTERNAL=1. Never do this with real recovery output."
+  fi
+  echo "Destination (already mounted): $OPT_DEST_DIR  ->  $DST_PART at $MNT"
+elif [[ -n "$OPT_DEST" ]]; then
+  DST_PART="$OPT_DEST"
+else
+  ask DST_LET "Enter DESTINATION drive letter (where the .img will be stored), e.g., 'b' for /dev/sdb1: " "" ""
+  [[ -n "$DST_LET" ]] || { echo "ERROR: no destination given."; exit 1; }
+  DST_PART="/dev/sd${DST_LET}1"   # assume partition 1 for destination
+fi
+
 if [[ ! -b "$DST_PART" ]]; then
   echo "ERROR: Destination partition $DST_PART not found."
   exit 1
 fi
 
-# Safety check: prevent same drive for src/dst (disk-level)
-if [[ "$SRC_DISK" == "/dev/sd${DST_LET}" ]]; then
-  echo "ERROR: Source and destination must be different drives."
+# Safety check: source and destination must not be the same physical disk.
+DST_BASE_DISK="$(_base_disks "$DST_PART" | head -n1 || true)"
+if [[ -n "$SRC_BASE_DISK" && "$SRC_BASE_DISK" == "$DST_BASE_DISK" ]]; then
+  echo "ERROR: Source and destination are the same physical disk (/dev/$SRC_BASE_DISK)."
   exit 1
 fi
 
@@ -153,13 +474,22 @@ echo "Source target options for $SRC_DISK:"
 echo "  1) Whole disk (recommended if you have space): $SRC_DISK"
 echo "  2) Specific partition on $SRC_DISK (saves space)"
 echo
-read -rp "Choose source target [1/2] (default: 1): " SRC_MODE
-SRC_MODE="${SRC_MODE:-1}"
+# If --source already named a partition, that IS the target; don't ask.
+if [[ -n "$OPT_SOURCE" ]]; then
+  if [[ "$(lsblk -ndo TYPE "$SRC_DISK" 2>/dev/null)" == "part" ]]; then SRC_MODE=2_PRESET; else SRC_MODE=1; fi
+else
+  ask SRC_MODE "Choose source target [1/2] (default: 1): " "" "1"
+fi
 
 SRC_DEV="$SRC_DISK"
 SRC_DESC="Whole disk"
 
-if [[ "$SRC_MODE" == "2" ]]; then
+if [[ "$SRC_MODE" == "2_PRESET" ]]; then
+  # --source pointed at a partition directly
+  SRC_DEV="$SRC_DISK"
+  SRC_DESC="Partition"
+  SRC_MODE=2
+elif [[ "$SRC_MODE" == "2" ]]; then
   echo
   echo "Partitions detected on $SRC_DISK:"
   # Show partitions only (TYPE=part) for this disk.
@@ -191,7 +521,7 @@ if [[ "$SRC_MODE" == "2" ]]; then
   done
 
   echo
-  read -rp "Enter partition number (1-${#PART_NAMES[@]}): " PSEL
+  ask PSEL "Enter partition number (1-${#PART_NAMES[@]}): " "" "1"
   if [[ ! "$PSEL" =~ ^[0-9]+$ ]] || (( PSEL < 1 || PSEL > ${#PART_NAMES[@]} )); then
     echo "ERROR: Invalid partition selection."
     exit 1
@@ -201,25 +531,82 @@ if [[ "$SRC_MODE" == "2" ]]; then
   SRC_DESC="Partition"
 fi
 
+# ---------------------------------------------------------------------------
+# --offset: image starting part-way into the source, via a loop device.
+#
+# Two uses:
+#  1) Resume into the middle of a disk, skipping a zone that keeps killing it.
+#  2) NTFS/exfat destinations stall on sparse/offset image writes. Mapping the
+#     SOURCE at an offset means the output is written sequentially from byte 0,
+#     which NTFS handles fine.
+# The offset is recorded in notes.txt - it is needed to reassemble the image.
+# ---------------------------------------------------------------------------
+cleanup_loop() {
+  if [[ -n "${LOOP_CLEANUP:-}" ]]; then
+    sudo losetup -d "$LOOP_CLEANUP" 2>/dev/null && echo "Detached $LOOP_CLEANUP"
+    LOOP_CLEANUP=""
+  fi
+}
+trap cleanup_loop EXIT INT TERM
+
+if [[ -n "$OPT_OFFSET" ]] && ! (( DRY_RUN )); then
+  SRC_SIZE_BYTES="$(blockdev --getsize64 "$SRC_DEV" 2>/dev/null || echo 0)"
+  if (( SRC_SIZE_BYTES > 0 && OPT_OFFSET >= SRC_SIZE_BYTES )); then
+    echo "ERROR: --offset $OPT_OFFSET is at/past the end of $SRC_DEV ($SRC_SIZE_BYTES bytes)."
+    exit 1
+  fi
+  if ! LOOP_DEV="$(sudo losetup -f --show -r --offset "$OPT_OFFSET" "$SRC_DEV" 2>&1)"; then
+    echo "ERROR: could not map a loop device at offset $OPT_OFFSET on $SRC_DEV:"
+    echo "  $LOOP_DEV"
+    exit 1
+  fi
+  LOOP_CLEANUP="$LOOP_DEV"
+  echo
+  echo "Offset mode: $SRC_DEV mapped read-only at byte $OPT_OFFSET -> $LOOP_DEV"
+  echo "The image starts at that offset; note it for reassembly."
+  SRC_DEV_UNDERLYING="$SRC_DEV"
+  SRC_DEV="$LOOP_DEV"
+  SRC_DESC="$SRC_DESC @ offset $OPT_OFFSET"
+elif [[ -n "$OPT_OFFSET" ]]; then
+  echo "Offset mode: would map $SRC_DEV at byte $OPT_OFFSET via losetup (dry run)"
+fi
+
 # Confirm intent
 echo
 echo "About to image:"
 echo "  SOURCE ($SRC_DESC) = $SRC_DEV"
 echo "  DEST partition     = $DST_PART (will mount and write image + mapfile into your chosen recovery folder)"
-read -rp "Proceed? (yes/NO): " OK
-[[ "${OK,,}" == "yes" ]] || { echo "Aborted."; exit 1; }
+confirm "Proceed? (yes/NO): " || { echo "Aborted."; exit 1; }
 
-# Prepare mount point
-MNT="/mnt/backupdrive"
+# Prepare mount point (MNT was resolved during destination selection above).
+# A mount left behind by a drive that was pulled makes everything under it return
+# EIO, including this mkdir. findmnt reads the mount table without touching the
+# filesystem, so it is safe to ask even when the mount is dead.
+STALE_SRC="$(findmnt -rno SOURCE --mountpoint "$MNT" 2>/dev/null | tail -n1 || true)"
+if [[ "$STALE_SRC" == /dev/* && ! -b "$STALE_SRC" ]]; then
+  echo "NOTE: $MNT is still mounted from $STALE_SRC, which is no longer attached."
+  echo "      Detaching the dead mount (umount -l)."
+  sudo umount -l "$MNT"
+fi
 sudo mkdir -p "$MNT"
 
+# With --dest-dir the destination is already mounted and verified; ddimg does
+# not touch mounts at all in that mode.
+if (( USE_EXISTING_MOUNT )); then
+  echo "Using existing mount: $DST_PART at $MNT (ddimg will not remount anything)"
+else
 # Ensure mountpoint is clean
 if mountpoint -q "$MNT"; then
   CUR_SRC="$(findmnt -n -o SOURCE --target "$MNT" 2>/dev/null || true)"
   echo
   echo "NOTE: $MNT is already mounted."
   echo "Mounted source: ${CUR_SRC:-unknown}"
-  read -rp "Unmount $MNT now so we can mount $DST_PART cleanly? (YES to unmount, anything else to keep): " UM_MNT
+  UM_MNT="no"
+  if (( UNMOUNT_CONFLICTS )); then
+    UM_MNT="yes"; echo "Unmounting (--unmount-conflicts)."
+  elif ! (( NONINTERACTIVE )); then
+    read -rp "Unmount $MNT now so we can mount $DST_PART cleanly? (YES to unmount, anything else to keep): " UM_MNT || true
+  fi
   if [[ "${UM_MNT,,}" == "yes" ]]; then
     sudo umount "$MNT"
     echo "Unmounted $MNT"
@@ -233,7 +620,12 @@ CURRENT_MNT=$(lsblk -no MOUNTPOINT "$DST_PART" 2>/dev/null || true)
 if [[ -n "$CURRENT_MNT" ]]; then
   echo
   echo "Destination partition is currently mounted at: $CURRENT_MNT"
-  read -rp "Unmount $DST_PART now? (YES to unmount, anything else to skip): " UM
+  UM="no"
+  if (( UNMOUNT_CONFLICTS )); then
+    UM="yes"; echo "Unmounting (--unmount-conflicts)."
+  elif ! (( NONINTERACTIVE )); then
+    read -rp "Unmount $DST_PART now? (YES to unmount, anything else to skip): " UM || true
+  fi
   if [[ "${UM,,}" == "yes" ]]; then
     sudo umount "$DST_PART"
     echo "Unmounted $DST_PART"
@@ -256,10 +648,11 @@ else
     echo "Expected:"
     echo "  $MNT -> $DST_PART"
     echo
-    echo "Fix: unmount $MNT (or rerun and choose YES when prompted), then try again."
+    echo "Fix: unmount $MNT (or pass --unmount-conflicts), then try again."
     exit 1
   fi
   echo "Destination already mounted correctly: $DST_PART at $MNT"
+fi
 fi
 
 # -----------------------------
@@ -281,32 +674,80 @@ if [[ "${SRC_BYTES:-0}" -gt 0 && -n "${DST_AVAIL:-}" ]]; then
     echo "             * image a single PARTITION instead of the whole disk,"
     echo "             * use a larger destination drive, or"
     echo "             * for a formatted/empty source, carve files (photorec) instead of imaging."
-    read -rp "  Continue anyway? (yes/NO): " SPACE_OK
-    [[ "${SPACE_OK,,}" == "yes" ]] || { echo "Aborted: insufficient destination space."; exit 1; }
+    if (( ALLOW_SMALL_DEST )); then
+      echo "  Continuing anyway (--allow-small-dest)."
+    else
+      confirm "  Continue anyway? (yes/NO): " || { echo "Aborted: insufficient destination space."; exit 1; }
+    fi
   else
     echo "  OK: destination has room for a full image."
   fi
 fi
 
-# Helper: resolve a user-entered path. If absolute, use as-is. If relative, treat as under $MNT.
+# Recovery folders are created under REC_BASE. With --dest-dir that is the
+# directory the operator named; otherwise it is the mountpoint ddimg mounted.
+REC_BASE="${OPT_DEST_DIR:-$MNT}"
+
+# Helper: resolve a user-entered path. Absolute -> as-is; relative -> under REC_BASE.
 resolve_rec_dir() {
   local input="$1"
   if [[ "$input" == /* ]]; then
     echo "$input"
   else
-    echo "$MNT/$input"
+    echo "$REC_BASE/$input"
   fi
 }
 
 # Helper: list candidate recovery folders under $MNT (contains recovery.map or recovery.log or image.img)
 list_recovery_folders() {
-  find "$MNT" -mindepth 1 -maxdepth 2 -type f \( -name "recovery.map" -o -name "recovery.log" -o -name "image.img" \) \
+  find "$REC_BASE" -mindepth 1 -maxdepth 2 -type f \( -name "recovery.map" -o -name "recovery.log" -o -name "image.img" \) \
     -printf '%h\n' 2>/dev/null | sort -u
+}
+
+# Helper: is this folder NAME in use? `-e` is not enough. After an unclean removal
+# an NTFS directory index can keep an entry whose MFT record was never written
+# (ls shows `d?????????`, stat gives EIO/EINVAL). `-e` reports such a name as free,
+# and the mkdir that follows then dies with "Input/output error". So also ask the
+# parent directory's listing, which needs no stat of the entry.
+name_taken() {
+  local p="$1" hit
+  [[ -e "$p" || -L "$p" ]] && return 0
+  # find exits non-zero on the very entries this is looking for: ignore its status.
+  hit="$(find "$(dirname "$p")" -mindepth 1 -maxdepth 1 -name "$(basename "$p")" -print -quit 2>/dev/null || true)"
+  [[ -n "$hit" ]]
+}
+
+# Helper: report listed-but-unreadable entries at the top of the destination.
+# They mean the filesystem lost a write (drive pulled or bridge dropped before the
+# metadata reached the platters). Neither ntfs-3g, ntfs3 nor ntfsfix can remove
+# them; ddimg just avoids those names. Sets DEST_BROKEN_NAMES.
+DEST_BROKEN_NAMES=""
+dest_health_check() {
+  local base="$1" e
+  [[ -d "$base" ]] || return 0
+  while IFS= read -r -d '' e; do
+    [[ -e "$e" || -L "$e" ]] || DEST_BROKEN_NAMES+="${e##*/}"$'\n'
+  done < <(find "$base" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+  [[ -n "$DEST_BROKEN_NAMES" ]] || return 0
+  echo
+  echo "WARNING: the destination filesystem has DAMAGED directory entries under $base:"
+  printf '%s' "$DEST_BROKEN_NAMES" | sed 's/^/    /'
+  echo "  They are listed but cannot be opened (a write was lost at an unclean removal)."
+  echo "  ddimg will not use those names. Linux cannot delete them: run 'chkdsk /f' on"
+  echo "  Windows, or reformat the recovery drive when it is empty."
 }
 
 # -----------------------------
 # Recovery directory selection
 # -----------------------------
+dest_health_check "$REC_BASE"
+# --dest-dir with no folder mode and no name means "write directly here".
+if [[ -n "$OPT_DEST_DIR" && -z "$OPT_RECOVERY_MODE" && -z "$OPT_NAME" ]]; then
+  REC_OPT="here"
+  REC_DIR="$OPT_DEST_DIR"
+  echo
+  echo "Recovery directory: $REC_DIR   (--dest-dir, used directly)"
+else
 echo
 echo "Recovery folder options:"
 echo "  1) Default: recovery (auto-increment if it exists: recovery-1, recovery-2, ...)"
@@ -314,8 +755,15 @@ echo "  2) Timestamped: recovery-YYYY-MM-DD_HH-MM (auto-increment if it exists)"
 echo "  3) Custom name: you type it (auto-increment if it already exists)"
 echo "  4) Re-attempt / Resume existing folder (NO auto-increment; reuses existing image/map)"
 echo
-read -rp "Choose option [1/2/3/4] (default: 1): " REC_OPT
-REC_OPT="${REC_OPT:-1}"
+case "${OPT_RECOVERY_MODE,,}" in
+  default)   REC_OPT_PRESET=1 ;;
+  timestamp) REC_OPT_PRESET=2 ;;
+  custom)    REC_OPT_PRESET=3 ;;
+  resume)    REC_OPT_PRESET=4 ;;
+  "")        REC_OPT_PRESET="" ;;
+  *) echo "ERROR: --recovery-mode must be default|timestamp|custom|resume"; exit 1 ;;
+esac
+ask REC_OPT "Choose option [1/2/3/4] (default: 1): " "$REC_OPT_PRESET" "1"
 
 REC_DIR=""
 BASE_NAME="recovery"
@@ -323,36 +771,35 @@ BASE_NAME="recovery"
 case "$REC_OPT" in
   1)
     BASE_NAME="recovery"
-    REC_DIR="$MNT/$BASE_NAME"
-    if [[ -e "$REC_DIR" ]]; then
+    REC_DIR="$REC_BASE/$BASE_NAME"
+    if name_taken "$REC_DIR"; then
       i=1
-      while [[ -e "$MNT/${BASE_NAME}-${i}" ]]; do
+      while name_taken "$REC_BASE/${BASE_NAME}-${i}"; do
         ((i++))
       done
-      REC_DIR="$MNT/${BASE_NAME}-${i}"
+      REC_DIR="$REC_BASE/${BASE_NAME}-${i}"
     fi
     ;;
   2)
     BASE_NAME="recovery-$(date +%F_%H-%M)"
-    REC_DIR="$MNT/$BASE_NAME"
-    if [[ -e "$REC_DIR" ]]; then
+    REC_DIR="$REC_BASE/$BASE_NAME"
+    if name_taken "$REC_DIR"; then
       i=1
-      while [[ -e "$MNT/${BASE_NAME}-${i}" ]]; do
+      while name_taken "$REC_BASE/${BASE_NAME}-${i}"; do
         ((i++))
       done
-      REC_DIR="$MNT/${BASE_NAME}-${i}"
+      REC_DIR="$REC_BASE/${BASE_NAME}-${i}"
     fi
     ;;
   3)
-    read -rp "Enter custom recovery folder name (e.g., recovery-1, case123, driveA): " BASE_NAME
-    BASE_NAME="${BASE_NAME:-recovery}"
-    REC_DIR="$MNT/$BASE_NAME"
-    if [[ -e "$REC_DIR" ]]; then
+    ask BASE_NAME "Enter custom recovery folder name (e.g., recovery-1, case123, driveA): " "$OPT_NAME" "recovery"
+    REC_DIR="$REC_BASE/$BASE_NAME"
+    if name_taken "$REC_DIR"; then
       i=1
-      while [[ -e "$MNT/${BASE_NAME}-${i}" ]]; do
+      while name_taken "$REC_BASE/${BASE_NAME}-${i}"; do
         ((i++))
       done
-      REC_DIR="$MNT/${BASE_NAME}-${i}"
+      REC_DIR="$REC_BASE/${BASE_NAME}-${i}"
     fi
     ;;
   4)
@@ -361,8 +808,7 @@ case "$REC_OPT" in
     echo "  A) Select from detected recovery folders on $MNT"
     echo "  B) Type a folder path/name manually"
     echo
-    read -rp "Choose [A/B] (default: A): " RES_MODE
-    RES_MODE="${RES_MODE:-A}"
+    ask RES_MODE "Choose [A/B] (default: A): " "$( [[ -n "$OPT_RESUME_DIR" ]] && echo B )" "A"
 
     if [[ "${RES_MODE,,}" == "a" ]]; then
       echo
@@ -370,19 +816,19 @@ case "$REC_OPT" in
       mapfile -t CANDIDATES < <(list_recovery_folders)
 
       if [[ ${#CANDIDATES[@]} -eq 0 ]]; then
-        echo "No existing recovery folders detected under $MNT."
+        echo "No existing recovery folders detected under $REC_BASE."
         echo "Falling back to manual entry."
         RES_MODE="B"
       else
         echo
         echo "Select a folder to resume:"
         for i in "${!CANDIDATES[@]}"; do
-          rel="${CANDIDATES[$i]#"$MNT"/}"
+          rel="${CANDIDATES[$i]#"$REC_BASE"/}"
           [[ "$rel" == "${CANDIDATES[$i]}" ]] && rel="${CANDIDATES[$i]}"
           printf "  %2d) %s\n" "$((i+1))" "$rel"
         done
         echo
-        read -rp "Enter number (1-${#CANDIDATES[@]}), or 'm' for manual: " PICK
+        ask PICK "Enter number (1-${#CANDIDATES[@]}), or 'm' for manual: " "" "1"
         if [[ "${PICK,,}" == "m" ]]; then
           RES_MODE="B"
         else
@@ -399,12 +845,12 @@ case "$REC_OPT" in
     if [[ "${RES_MODE,,}" == "b" ]]; then
       echo
       echo "Manual resume entry:"
-      echo " - Enter an existing folder path (absolute) OR a folder name under $MNT"
+      echo " - Enter an existing folder path (absolute) OR a folder name under $REC_BASE"
       echo "   Examples:"
       echo "     recovery-3"
       echo "     /mnt/backupdrive/recovery-3"
       echo
-      read -rp "Enter existing recovery folder to resume: " RESUME_INPUT
+      ask RESUME_INPUT "Enter existing recovery folder to resume: " "$OPT_RESUME_DIR" ""
       if [[ -z "${RESUME_INPUT:-}" ]]; then
         echo "ERROR: You must enter a folder path/name to resume."
         exit 1
@@ -424,20 +870,42 @@ case "$REC_OPT" in
   *)
     echo "Invalid option. Using default: recovery (auto-increment)."
     BASE_NAME="recovery"
-    REC_DIR="$MNT/$BASE_NAME"
-    if [[ -e "$REC_DIR" ]]; then
+    REC_DIR="$REC_BASE/$BASE_NAME"
+    if name_taken "$REC_DIR"; then
       i=1
-      while [[ -e "$MNT/${BASE_NAME}-${i}" ]]; do
+      while name_taken "$REC_BASE/${BASE_NAME}-${i}"; do
         ((i++))
       done
-      REC_DIR="$MNT/${BASE_NAME}-${i}"
+      REC_DIR="$REC_BASE/${BASE_NAME}-${i}"
     fi
     ;;
 esac
 
-# Create recovery directory (in resume mode it already exists; mkdir -p is safe)
-sudo mkdir -p "$REC_DIR"
-sudo chown "$(id -u)":"$(id -g)" "$REC_DIR" || true
+fi
+
+# Create recovery directory (in resume mode it already exists; mkdir -p is safe).
+# A dry run must not touch the filesystem, so skip creation entirely.
+if (( DRY_RUN )); then
+  echo "(dry run: not creating $REC_DIR)"
+else
+  if ! sudo mkdir -p "$REC_DIR"; then
+    echo
+    echo "ERROR: could not create the recovery folder: $REC_DIR"
+    if name_taken "$REC_DIR" && [[ ! -e "$REC_DIR" ]]; then
+      echo "  That name is a damaged entry on the destination filesystem (listed, but"
+      echo "  not openable). Pick another folder name (--recovery-mode custom --name X),"
+      echo "  or repair the volume: 'chkdsk /f' on Windows, or reformat it if empty."
+    else
+      echo "  The destination is not accepting writes. Check that it is still attached"
+      echo "  and mounted read-write:  findmnt --target '$REC_BASE' ; sudo dmesg | tail"
+    fi
+    exit 1
+  fi
+  sudo chown "$(id -u)":"$(id -g)" "$REC_DIR" || true
+  # Push the new folder to the platters now. USB bridges that report no cache page
+  # get no FLUSH from the kernel, so an early unplug otherwise loses it.
+  sync -f "$REC_DIR" 2>/dev/null || true
+fi
 
 IMG="$REC_DIR/image.img"
 MAP="$REC_DIR/recovery.map"
@@ -458,8 +926,7 @@ if [[ "$REC_OPT" == "4" ]]; then
     echo "  $IMG"
     echo "If you proceed, ddrescue will create a new image file in this folder."
   fi
-  read -rp "Proceed using this folder and these file paths? (yes/NO): " RES_OK
-  [[ "${RES_OK,,}" == "yes" ]] || { echo "Aborted."; exit 1; }
+  confirm "Proceed using this folder and these file paths? (yes/NO): " || { echo "Aborted."; exit 1; }
 fi
 
 # -----------------------------
@@ -467,11 +934,11 @@ fi
 # -----------------------------
 echo
 echo "Imaging profiles:"
-echo "  (all profiles use -c 2048 = 1 MiB reads for speed; dying/failing add -O = reopen-on-error)"
+echo "  (all profiles use -d = direct disc access and -c 2048 = 1 MiB reads; dying/failing add -O = reopen-on-error)"
 echo "  1) Normal (balanced):"
 echo "       PASS 1: ddrescue -n"
 echo "       PASS 2: ddrescue -r3"
-echo "       PASS 3: optional ddrescue -d -r3"
+echo "       PASS 3: optional ddrescue -r3"
 echo
 echo "  2) Dying disk / TRIAGE (avoid week-long retries):"
 echo "       PASS 1: ddrescue -n -O"
@@ -481,7 +948,7 @@ echo
 echo "  3) Aggressive (more retries; only if drive is stable):"
 echo "       PASS 1: ddrescue -n"
 echo "       PASS 2: ddrescue -r7"
-echo "       PASS 3: ddrescue -d -r7"
+echo "       PASS 3: ddrescue -r7"
 echo
 echo "  4) Severely failing / HANG-PRONE (skip slow zones + timeout escape):"
 echo "       PASS 1: ddrescue -n --min-read-rate=64KiB --skip-size=1MiB,64MiB --timeout=8"
@@ -491,13 +958,20 @@ echo
 echo "  5) Dead head / auto (needs ddrescue 1.30+; leans on the new sweeping phase):"
 echo "       PASS 1: ddrescue -n --min-read-rate=0 --timeout=5m"
 echo "       PASS 2: ddrescue -n -R --min-read-rate=0 --timeout=5m"
-echo "       PASS 3: optional ddrescue -d -r1 --timeout=10m"
+echo "       PASS 3: optional ddrescue -r1 --timeout=10m"
 echo "       Skip size is left at the 1.30 default (infile_size/32768, max 1% of disk),"
 echo "       which scales with drive size instead of the fixed values in profile 4."
 echo "       --min-read-rate=0 means auto: recalculated each second as avg_rate/10."
 echo
-read -rp "Choose profile [1/2/3/4/5] (default: 1): " PROFILE
-PROFILE="${PROFILE:-1}"
+case "${OPT_PROFILE,,}" in
+  ""|1|normal)      PROFILE_PRESET="${OPT_PROFILE:+1}" ;;
+  2|triage)         PROFILE_PRESET=2 ;;
+  3|aggressive)     PROFILE_PRESET=3 ;;
+  4|hangprone)      PROFILE_PRESET=4 ;;
+  5|deadhead)       PROFILE_PRESET=5 ;;
+  *) echo "ERROR: --profile must be 1..5 or normal|triage|aggressive|hangprone|deadhead"; exit 1 ;;
+esac
+ask PROFILE "Choose profile [1/2/3/4/5] (default: 1): " "$PROFILE_PRESET" "1"
 
 PROFILE_NAME="Normal"
 PASS1_ARGS=()
@@ -511,7 +985,7 @@ case "$PROFILE" in
     PROFILE_NAME="Normal"
     PASS1_ARGS=(-n)
     PASS2_ARGS=(-r3)
-    PASS3_ARGS=(-d -r3)
+    PASS3_ARGS=(-r3)
     RUN_PASS2_DEFAULT_PROMPT="yes"
     RUN_PASS3_DEFAULT_PROMPT="no"
     ;;
@@ -531,7 +1005,7 @@ case "$PROFILE" in
     PROFILE_NAME="Aggressive"
     PASS1_ARGS=(-n)
     PASS2_ARGS=(-r7)
-    PASS3_ARGS=(-d -r7)
+    PASS3_ARGS=(-r7)
     RUN_PASS2_DEFAULT_PROMPT="yes"
     RUN_PASS3_DEFAULT_PROMPT="no"
     ;;
@@ -561,7 +1035,7 @@ case "$PROFILE" in
     PROFILE_NAME="DeadHead-Auto"
     PASS1_ARGS=(-n -O --min-read-rate=0 --timeout=5m)
     PASS2_ARGS=(-n -R -O --min-read-rate=0 --timeout=5m)
-    PASS3_ARGS=(-d -O -r1 --timeout=10m)
+    PASS3_ARGS=(-O -r1 --timeout=10m)
     RUN_PASS2_DEFAULT_PROMPT="yes"
     RUN_PASS3_DEFAULT_PROMPT="no"
     ;;
@@ -570,7 +1044,7 @@ case "$PROFILE" in
     PROFILE_NAME="Normal"
     PASS1_ARGS=(-n)
     PASS2_ARGS=(-r3)
-    PASS3_ARGS=(-d -r3)
+    PASS3_ARGS=(-r3)
     RUN_PASS2_DEFAULT_PROMPT="yes"
     RUN_PASS3_DEFAULT_PROMPT="no"
     ;;
@@ -578,13 +1052,33 @@ esac
 
 # -----------------------------
 # COMMON args applied to EVERY pass, all profiles.
+#   -d = direct disc access (O_DIRECT), bypassing the kernel page cache.
+#   REQUIRED on failing media, for two reasons:
+#     1) Without it the kernel's readahead merges ddrescue's reads into much
+#        larger ATA commands, so a single marginal sector kills a whole
+#        readahead window instead of one cluster. Measured on a TOSHIBA
+#        MQ01ACF050 (2026-08-25) with read_ahead_kb=8192 and
+#        max_sectors_kb=4096: every 1 MiB read became a 4 MiB command
+#        ("dma 4194304" in dmesg), and /proc/PID/io showed 28.79 GB read from
+#        the platter to deliver 21.43 GB -- 7.4 GB (34%) of pure waste, paid
+#        for at 15 s + a ~2 s link reset per failed command.
+#     2) Cached reads make ddrescue's error positions wrong: the page cache
+#        reports the failure for the whole readahead window, so good sectors
+#        get marked bad and are then skipped forever.
+#   Note ddrescue reads at hardware-sector granularity when trimming/scraping,
+#   which O_DIRECT alignment requirements satisfy, so -d is safe on all passes.
+#
 #   -c 2048 = 1 MiB reads. THE most important throughput flag: ddrescue's
 #   default 64 KiB reads cap around ~6 MB/s because each read is a synchronous
 #   round-trip; 1 MiB reads reach ~100 MB/s on healthy zones (~15x faster).
 #   ddrescue still refines bad clusters at hardware-sector granularity during
 #   trimming/scraping, so a large read size does not reduce what is recovered.
 # -----------------------------
-COMMON_ARGS=(-c 2048)
+# Read size. -c is the single most important throughput flag (64KiB default caps
+# ~6 MB/s; 1 MiB hits ~100 MB/s), BUT a large read fails on ONE bad sector, so on
+# scattered-defect media a big -c makes mostly-good ground indistinguishable from
+# dead ground. Drop to 16-64 there, and let ddrescue scrape.
+COMMON_ARGS=(-d -c "$CLUSTER_SIZE")
 
 echo
 echo "Recovery directory: $REC_DIR"
@@ -595,12 +1089,17 @@ echo "Selected profile:         $PROFILE_NAME"
 echo "Source target:            $SRC_DEV ($SRC_DESC)"
 echo
 
-# Write basic notes (append so resume attempts keep history)
+# Write basic notes (append so resume attempts keep history).
+# Skipped on a dry run - a preview must not write anything.
+if (( DRY_RUN )); then
+  echo "(dry run: not writing notes)"
+else
 {
   echo "-----"
   echo "ddimg run: $(date -Is)"
   echo "PROFILE: $PROFILE_NAME"
   echo "SOURCE TARGET: $SRC_DEV ($SRC_DESC)"
+  [[ -n "$OPT_OFFSET" ]] && echo "IMAGE OFFSET: $OPT_OFFSET bytes (image byte 0 == source byte $OPT_OFFSET)"
   echo "DEST PARTITION: $DST_PART"
   echo "MOUNTPOINT: $MNT"
   echo "RECOVERY DIR: $REC_DIR"
@@ -615,6 +1114,7 @@ echo
     echo "  PASS 3: ddrescue ${COMMON_ARGS[*]} ${PASS3_ARGS[*]} \"$SRC_DEV\" \"$IMG\" \"$MAP\""
   fi
 } >>"$NOTES" 2>/dev/null || true
+fi
 
 # -----------------------------
 # FINAL destination safety check — verify where the image will ACTUALLY land.
@@ -625,52 +1125,622 @@ echo
 assert_external_dest "$REC_DIR"
 
 # -----------------------------
-# ddrescue passes
+# Source prep: make the drive FAIL FAST (SCT ERC) before any read.
+#
+# Most consumer drives ship with SCT Error Recovery Control disabled, so on a
+# marginal sector they retry internally for 30+ s. The kernel's per-command
+# timeout (default 30 s) fires first, the command is torn down, and the read
+# looks like a HANG -- a readable drive gets misdiagnosed as dead.
+#
+# Set ERC below the kernel timeout so the DRIVE gives up first and returns a
+# clean error ddrescue can act on. ERC is volatile: it resets on power loss,
+# so this re-applies on every ddimg run (including resumes).
 # -----------------------------
-echo "=== PASS 1 ==="
-echo "Running: sudo ddrescue ${COMMON_ARGS[*]} ${PASS1_ARGS[*]} \"$SRC_DEV\" \"$IMG\" \"$MAP\""
-sudo ddrescue "${COMMON_ARGS[@]}" "${PASS1_ARGS[@]}" "$SRC_DEV" "$IMG" "$MAP"
+# ---------------------------------------------------------------------------
+# ATA passthrough guard.
+#
+# smartctl and hdparm issue SG_IO ATA passthrough. On a bridge that does not
+# implement it properly (Innostor IS611 1f75:0611 is the known-bad one here)
+# these block in uninterruptible D-state, where `timeout` does NOT return and
+# even SIGKILL does nothing -- the only release is
+#   echo offline > /sys/block/sdX/device/state ; ... ; echo running > ...
+# and a wedged passthrough then blocks every LATER tool on that device,
+# including ddrescue's open() of the source. One stuck smartctl is enough to
+# hang the whole run, which looks exactly like "ddimg locks up".
+#
+# So we do NOT bound each call and hope. We probe ONCE, latch the result, and
+# never issue another passthrough on a device that failed the probe. At most
+# one command can ever wedge, and DDIMG_SKIP_SMART=1 / --skip-smart makes it
+# zero for a bridge already known to be bad.
+# ---------------------------------------------------------------------------
+SMART_OK="unknown"          # unknown | yes | no
+SMART_WHY=""
+SMART_CMD_TIMEOUT="${DDIMG_SMART_TIMEOUT:-20}"
 
-echo
-read -rp "PASS 1 complete. Run PASS 2? (default: ${RUN_PASS2_DEFAULT_PROMPT^^}) [yes/NO]: " CONT
-CONT="${CONT:-$RUN_PASS2_DEFAULT_PROMPT}"
-if [[ "${CONT,,}" != "yes" ]]; then
-  echo "Done after PASS 1. Files at:"
-  echo "  $IMG"
-  echo "  $MAP"
-  echo "  $NOTES"
+# Every smartctl invocation in this script goes through here.
+smart() { sudo timeout "$SMART_CMD_TIMEOUT" smartctl "$@"; }
+
+smart_available() {
+  case "$SMART_OK" in
+    yes) return 0 ;;
+    no)  return 1 ;;
+  esac
+
+  if [[ "${DDIMG_SKIP_SMART:-0}" == "1" ]]; then
+    SMART_OK="no"; SMART_WHY="disabled by --skip-smart"
+    return 1
+  fi
+
+  local rc=0
+  smart -i "$SRC_IDENT_DEV" >/dev/null 2>&1 || rc=$?
+  if (( rc == 0 )); then
+    SMART_OK="yes"; SMART_WHY=""
+    return 0
+  fi
+
+  SMART_OK="no"
+  if (( rc == 124 || rc == 137 )); then
+    SMART_WHY="passthrough timed out after ${SMART_CMD_TIMEOUT}s - bridge does not support SAT"
+    echo "WARNING: ATA passthrough to $SRC_IDENT_DEV timed out." >&2
+    echo "         Skipping ALL further SMART/ERC commands on this device." >&2
+    echo "         If a probe is stuck in D-state, release it with:" >&2
+    echo "           echo offline | sudo tee /sys/block/\${SRC_DISK#/dev/}/device/state" >&2
+    echo "           sleep 15; echo running | sudo tee /sys/block/\${SRC_DISK#/dev/}/device/state" >&2
+  else
+    SMART_WHY="smartctl exited $rc - no SAT passthrough on this transport"
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# SMART snapshot -> notes. Records the drive's condition at the moment work
+# started, which is the baseline every later reading is judged against.
+# Also enables SMART if the drive shipped with it off: a clean-looking report
+# from a drive that was never recording is an absence of data, not of problems.
+# ---------------------------------------------------------------------------
+smart_snapshot() {
+  local dev="$SRC_IDENT_DEV"
+  echo
+  echo "=== SMART snapshot ==="
+  if ! smart_available; then
+    echo "SMART/ATA passthrough unavailable on $dev ($SMART_WHY) - skipping."
+    { echo; echo "--- SMART snapshot $(date '+%F %T') for $dev ---"
+      echo "skipped: $SMART_WHY"; } >> "$NOTES" 2>/dev/null || true
+    return 0
+  fi
+  if smart -i "$dev" 2>/dev/null | grep -q "SMART support is: *Disabled"; then
+    echo "SMART was DISABLED on this drive - enabling it (it was recording nothing)."
+    smart -s on "$dev" >/dev/null 2>&1 || true
+  fi
+  smart -H "$dev" 2>/dev/null | grep -E "test result|SMART Health" || true
+  smart -A "$dev" 2>/dev/null \
+    | grep -E "Reallocated_Sector|Current_Pending|Offline_Uncorrect|Reported_Uncorrect|UDMA_CRC|G-Sense|Load_Cycle|Temperature_Cel" \
+    | sed 's/^/  /' || true
+  { echo; echo "--- SMART snapshot $(date '+%F %T') for $dev ---"
+    smart -a "$dev" 2>&1; } >> "$NOTES" 2>/dev/null || true
+  echo "(full smartctl -a appended to notes.txt)"
+}
+
+# Current drive temperature in Celsius, or empty if unavailable.
+# Prefers attr 194 Temperature_Celsius, falls back to 190 Airflow_Temperature.
+# Must never fail: smartctl returns non-zero on devices it cannot read (loop
+# devices, bridges without SAT), and under `set -o pipefail` that would kill the
+# whole run from inside a command substitution.
+drive_temp() {
+  smart_available || return 0
+  { smart -A "$SRC_IDENT_DEV" 2>/dev/null || true; } | awk '
+    /Temperature_Celsius/   { t=$10 }
+    /Airflow_Temperature/   { if (t=="") t=$10 }
+    END { if (t ~ /^[0-9]+$/) print t }' || true
+}
+
+# Pause between passes while the drive is too hot. Heat is cumulative damage and
+# ddrescue resumes for free, so waiting costs nothing but time.
+temp_guard() {
+  local where="${1:-}" t waited=0
+  (( TEMP_GUARD )) || return 0
+  t="$(drive_temp || true)"
+  [[ -n "$t" ]] || { echo "Temperature not reportable on $SRC_IDENT_DEV - skipping guard"; return 0; }
+  if (( t < MAX_TEMP )); then
+    echo "Drive temperature ${t}C (limit ${MAX_TEMP}C) - OK ${where}"
+    return 0
+  fi
+  echo
+  echo "=========================================================================="
+  echo "TOO HOT: ${t}C >= ${MAX_TEMP}C ${where}. Pausing to cool to ${COOL_TO}C."
+  echo "Heat is cumulative damage; ddrescue resumes for free. Improve airflow now."
+  echo "=========================================================================="
+  while (( waited < TEMP_MAX_WAIT )); do
+    sleep 30; waited=$(( waited + 30 ))
+    t="$(drive_temp || true)"; [[ -n "$t" ]] || break
+    echo "  ...${t}C after ${waited}s"
+    (( t <= COOL_TO )) && { echo "Cooled to ${t}C - resuming."; return 0; }
+  done
+  echo "WARNING: still ${t:-?}C after ${waited}s (--temp-max-wait). Continuing anyway."
+  { echo "--- thermal pause $(date '+%F %T'): ${t:-?}C, waited ${waited}s ---"; } >> "$NOTES" 2>/dev/null || true
+}
+
+prep_source_erc() {
+  local disk="${SRC_DISK#/dev/}"
+  echo
+  echo "=== Source prep: error-recovery timing ==="
+
+  local cur=""
+  if smart_available; then
+    cur="$(smart -l scterc "$SRC_DISK" 2>/dev/null | grep -A2 'SCT Error Recovery' | tr -s ' ' || true)"
+    if [[ -n "$cur" ]]; then echo "$cur"; fi
+
+    if smart -l scterc,"$ERC_DECISEC","$ERC_DECISEC" "$SRC_DISK" >/dev/null 2>&1; then
+      echo "SCT ERC set to $((ERC_DECISEC/10))s read/write."
+    else
+      echo "SCT ERC not supported by this drive (or command refused)."
+      echo "Falling back to a lower kernel timeout instead."
+    fi
+  else
+    echo "ATA passthrough unavailable ($SMART_WHY) - no ERC to set."
+    echo "Falling back to a lower kernel timeout instead."
+  fi
+
+  if [[ -w "/sys/block/$disk/device/timeout" ]] || sudo test -w "/sys/block/$disk/device/timeout"; then
+    local oldto=""
+    oldto="$(sudo cat "/sys/block/$disk/device/timeout" 2>/dev/null || true)"
+    echo "$KERNEL_TIMEOUT" | sudo tee "/sys/block/$disk/device/timeout" >/dev/null 2>&1 \
+      && echo "Kernel command timeout: ${oldto}s -> ${KERNEL_TIMEOUT}s"
+  fi
+
+  {
+    echo
+    echo "--- source prep $(date '+%F %T') ---"
+    echo "SCT ERC target: $((ERC_DECISEC/10))s ; kernel timeout: ${KERNEL_TIMEOUT}s"
+    if smart_available; then
+      smart -l scterc "$SRC_DISK" 2>&1 | grep -A2 'SCT Error Recovery'
+    else
+      echo "SCT ERC: unavailable ($SMART_WHY)"
+    fi
+  } >> "$NOTES" 2>/dev/null || true
+}
+
+# -----------------------------
+# Dry run: show the resolved plan and stop before touching anything.
+# -----------------------------
+if (( DRY_RUN )); then
+  echo
+  echo "=== DRY RUN - no imaging performed ==="
+  echo "  source        : $SRC_DEV  ($SRC_DESC)"
+  echo "  source ident  : model='${SRC_MODEL:-?}' serial='${SRC_SERIAL:-?}'"
+  echo "  destination   : $DST_PART at $MNT"
+  echo "  recovery dir  : $REC_DIR"
+  echo "  image         : $IMG"
+  echo "  mapfile       : $MAP"
+  echo "  profile       : $PROFILE_NAME"
+  echo "  passes        : ${OPT_PASSES:-2} (max)"
+  echo "  stop at       : ${STOP_AT_PERCENT}% rescued"
+  echo "  temp guard    : $( (( TEMP_GUARD )) && echo "pause above ${MAX_TEMP}C" || echo disabled )"
+  echo "  map repair    : $( (( AUTO_MAP_REPAIR )) && echo automatic || echo "ask/off" ) (threshold $((MAP_REPAIR_THRESHOLD_CPCT/100))%)"
+  echo "  abort exit    : $( (( ABORT_EXIT )) && echo enabled || echo disabled )"
+  [[ -n "$OPT_OFFSET" ]] && echo "  offset        : $OPT_OFFSET bytes"
+  [[ -n "$OPT_CARVE" ]]  && echo "  carve         : $OPT_CARVE -> $REC_DIR/carved"
+  echo "  PASS 1        : ddrescue ${COMMON_ARGS[*]} ${PASS1_ARGS[*]} $SRC_DEV $IMG $MAP"
+  echo "  PASS 2        : ddrescue ${COMMON_ARGS[*]} ${PASS2_ARGS[*]} $SRC_DEV $IMG $MAP"
+  [[ ${#PASS3_ARGS[@]} -gt 0 ]] && echo "  PASS 3        : ddrescue ${COMMON_ARGS[*]} ${PASS3_ARGS[*]} $SRC_DEV $IMG $MAP"
+  echo "=== end dry run ==="
   exit 0
 fi
 
-echo
-echo "=== PASS 2 ==="
-echo "Running: sudo ddrescue ${COMMON_ARGS[*]} ${PASS2_ARGS[*]} \"$SRC_DEV\" \"$IMG\" \"$MAP\""
-sudo ddrescue "${COMMON_ARGS[@]}" "${PASS2_ARGS[@]}" "$SRC_DEV" "$IMG" "$MAP"
+# ERC 7.0s (70 deciseconds), kernel timeout 15s -- keep kernel ABOVE erc so the
+# drive errors first rather than the kernel resetting the bus.
+ERC_DECISEC="${DDIMG_ERC_DECISEC:-70}"
+KERNEL_TIMEOUT="${DDIMG_KERNEL_TIMEOUT:-15}"
+if [[ "${DDIMG_SKIP_ERC:-0}" != "1" ]]; then
+  prep_source_erc || echo "Source prep had a non-fatal error; continuing."
+fi
+smart_snapshot || echo "SMART snapshot had a non-fatal error; continuing."
+
+# -----------------------------
+# Per-pass mapfile summary -> stdout AND notes.txt
+#
+# Read the ERROR columns, not just "rescued": bad-sector 0 / bad areas 0
+# alongside read errors means the drive is REFUSING COMMANDS (ABRT / lab job),
+# not returning bad sectors. Genuine defects accumulate in bad-sector.
+# -----------------------------
+log_pass_summary() {  # arg: pass label
+  local label="$1"
+  [[ -f "$MAP" ]] || return 0
+  echo
+  echo "=== ${label} mapfile summary ==="
+  local summary=""
+  summary="$(ddrescuelog -t "$MAP" 2>&1 || true)"
+  echo "$summary"
+  {
+    echo
+    echo "--- ${label} summary $(date '+%F %T') ---"
+    echo "$summary"
+  } >> "$NOTES" 2>/dev/null || true
+}
+
+# -----------------------------
+# Rescued percentage from the mapfile (integer, floor).
+# -----------------------------
+# NOTE: uses only 2-arg match()/RSTART/RLENGTH. mawk (Ubuntu's default awk)
+# does NOT support gawk's 3-arg match(), and would fail silently here - which
+# would make the stop-at-percent rule never fire.
+#
+# map_cpct <label> -> that mapfile category as CENTI-percent (0.01% units), so
+# small but meaningful movements are still visible as integers.
+map_cpct() {
+  local label="$1"
+  [[ -f "$MAP" ]] || { echo 0; return 0; }
+  ddrescuelog -t "$MAP" 2>/dev/null \
+    | awk -v L="$label" '$0 ~ ("^ *" L ":") && !found {
+             if (match($0, /\([ ]*[0-9.]+%\)/)) {
+               v = substr($0, RSTART, RLENGTH)
+               gsub(/[()% ]/, "", v)
+               printf "%d\n", (v * 100) + 0.5; found = 1
+             }
+           }
+           END { if (!found) print 0 }' \
+    | head -n1
+}
+
+rescued_pct() { echo $(( $(map_cpct rescued) / 100 )); }
+
+# Areas counted for a mapfile category (second number on the line).
+map_areas() {
+  local label="$1"
+  [[ -f "$MAP" ]] || { echo 0; return 0; }
+  ddrescuelog -t "$MAP" 2>/dev/null \
+    | awk -v L="$label" '$0 ~ ("^ *" L ":") && !found { for(i=1;i<=NF;i++) if($i=="in"){print $(i+1)+0; found=1; break} }
+           END { if (!found) print 0 }' \
+    | head -n1
+}
+
+# Bad/unknown share of the map = everything ddrescue could not read cleanly.
+map_damage_cpct() {
+  echo $(( $(map_cpct bad-sector) + $(map_cpct non-trimmed) + $(map_cpct non-scraped) ))
+}
+
+# Stop once the operator's threshold is met. Past ~95% the remaining work costs
+# hours and drive life for a few MB; the operator reviews what came back and
+# decides whether the tail is worth chasing.
+should_stop_for_threshold() {
+  local pct
+  [[ "${STOP_AT_PERCENT:-0}" =~ ^[0-9]+$ ]] || return 1
+  (( STOP_AT_PERCENT > 0 )) || return 1
+  pct="$(rescued_pct)"
+  [[ "$pct" =~ ^[0-9]+$ ]] || return 1
+  if (( pct >= STOP_AT_PERCENT )); then
+    echo
+    echo "=========================================================================="
+    echo "STOPPING: ${pct}% rescued, at or above the --stop-at-percent threshold"
+    echo "(${STOP_AT_PERCENT}%). Further passes are opt-in."
+    echo "Review what was recovered, then re-run with --stop-at-percent 0 (or a"
+    echo "higher value) if the remaining ${STOP_AT_PERCENT}%+ is worth chasing."
+    echo "=========================================================================="
+    return 0
+  fi
+  return 1
+}
+
+# Re-resolve the source by model+serial before EVERY pass. USB and SATA drives
+# re-letter on any glitch or re-plug; imaging (or worse, writing to) the wrong
+# disk is the one unrecoverable mistake this tool can make.
+verify_source_identity() {
+  local base dev model serial check_dev backing
+  # In --offset mode SRC_DEV is a loop device, which carries no model/serial of
+  # its own. Verify the disk BEHIND it, and confirm the loop still maps that
+  # disk -- otherwise every pass would abort claiming the drive was swapped.
+  if [[ -n "$SRC_DEV_UNDERLYING" ]]; then
+    [[ -b "$SRC_DEV" ]] || { echo "ERROR: loop device $SRC_DEV has disappeared."; exit 1; }
+    backing="$(losetup -nO BACK-FILE "$SRC_DEV" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+    if [[ -n "$backing" && "$backing" != "$SRC_DEV_UNDERLYING" ]]; then
+      echo
+      echo "=========================================================================="
+      echo "ABORTING: $SRC_DEV no longer maps $SRC_DEV_UNDERLYING."
+      echo "  loop now backed by: '${backing}'"
+      echo "=========================================================================="
+      exit 1
+    fi
+    check_dev="$SRC_DEV_UNDERLYING"
+  else
+    check_dev="$SRC_DEV"
+  fi
+  [[ -b "$check_dev" ]] || { echo "ERROR: source $check_dev has disappeared."; exit 1; }
+  base="$(_base_disks "$check_dev" | head -n1 || true)"
+  if [[ -n "$base" ]]; then dev="/dev/${base}"; else dev="$check_dev"; fi
+  model="$(lsblk -ndo MODEL "$dev" 2>/dev/null | sed 's/[[:space:]]*$//' || true)"
+  serial="$(lsblk -ndo SERIAL "$dev" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ "$model" != "$SRC_MODEL" || "$serial" != "$SRC_SERIAL" ]]; then
+    echo
+    echo "=========================================================================="
+    echo "ABORTING: $SRC_DEV is no longer the disk this job started on."
+    echo "  expected: model='${SRC_MODEL}' serial='${SRC_SERIAL}'"
+    echo "  found:    model='${model}'     serial='${serial}'"
+    echo "The device letter has been reassigned to a different drive."
+    echo "=========================================================================="
+    exit 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Post-fault mapfile repair.
+#
+# When the bus dies mid-pass, ddrescue marks everything it could not reach as
+# bad/non-trimmed - often huge regions that are actually fine. Those regions are
+# then SKIPPED FOREVER on later passes. Repair rewrites them back to "non-tried"
+# so the next pass retries them.
+#
+#   ddrescuelog --change-types='*/-,???' in.map > out.map
+#     * = non-trimmed, / = non-scraped, - = bad-sector   ->   ? = non-tried
+#
+# Only offered when damage JUMPS by more than the threshold in a single pass,
+# which is the signature of a bus death rather than of real defects accumulating.
+# ---------------------------------------------------------------------------
+bus_fault_since() {  # arg: kernel-uptime baseline
+  local base="$1"
+  sudo dmesg 2>/dev/null \
+    | awk -v b="$base" -F'[][]' '($2+0) > b' \
+    | grep -qE "DID_BAD_TARGET|disable device|SATA link down|revalidation failed|reset SuperSpeed|link is slow to respond"
+}
+
+repair_mapfile() {
+  local backup="${MAP}.pre-repair.$(date +%Y%m%d-%H%M%S)"
+  cp -a "$MAP" "$backup" 2>/dev/null || sudo cp -a "$MAP" "$backup"
+  echo "Backed up mapfile -> $backup"
+  if ddrescuelog --change-types='*/-,???' "$MAP" > "${MAP}.repaired" 2>/dev/null \
+     && [[ -s "${MAP}.repaired" ]]; then
+    mv "${MAP}.repaired" "$MAP" 2>/dev/null || sudo mv "${MAP}.repaired" "$MAP"
+    echo "Mapfile repaired: bad/non-trimmed/non-scraped -> non-tried."
+    echo "New status:"; ddrescuelog -t "$MAP" 2>/dev/null | sed 's/^/    /'
+    { echo; echo "--- mapfile repaired $(date '+%F %T') (backup: $backup) ---"
+      ddrescuelog -t "$MAP" 2>/dev/null; } >> "$NOTES" 2>/dev/null || true
+    return 0
+  fi
+  rm -f "${MAP}.repaired"
+  echo "WARNING: mapfile repair failed; the original is untouched (backup at $backup)."
+  return 1
+}
+
+maybe_repair_mapfile() {  # args: <damage-before-cpct> <uptime-baseline>
+  local before="$1" base="$2" after delta
+  after="$(map_damage_cpct)"
+  delta=$(( after - before ))
+  (( delta > MAP_REPAIR_THRESHOLD_CPCT )) || return 0
+
+  # If the pass rescued NOTHING, the drive is refusing commands and the whole
+  # device shows as "damage". Repair is meaningless here - rewriting everything
+  # to non-tried would just make the next pass retry a drive that reads nothing.
+  # Let the abort-pattern verdict speak instead.
+  if (( $(map_cpct rescued) == 0 )); then
+    return 0
+  fi
+
+  echo
+  echo "=========================================================================="
+  echo "WARNING: unreadable area jumped by $((delta / 100)).$(printf '%02d' $((delta % 100)))%"
+  echo "in a single pass (now $((after / 100)).$(printf '%02d' $((after % 100)))% bad/unknown)."
+  if bus_fault_since "$base"; then
+    echo "dmesg shows a BUS/LINK FAULT during this pass - so much of that region is"
+    echo "very likely fine, just unreachable while the drive was off the bus."
+  else
+    echo "No bus fault seen in dmesg, so this may be genuine damage."
+  fi
+  echo "Left as-is, those blocks are skipped on every later pass."
+  echo "=========================================================================="
+
+  if (( AUTO_MAP_REPAIR )); then
+    echo "Repairing (--auto-map-repair)."
+    repair_mapfile
+  elif (( NONINTERACTIVE )); then
+    echo "Not repairing: pass --auto-map-repair to do this automatically."
+  elif confirm "Rewrite those blocks to non-tried so the next pass retries them? (yes/NO): "; then
+    repair_mapfile
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Abort-rate early exit.
+#
+# A drive that ABORTs every command returns almost nothing while leaving
+# bad-sector at ~0: it is refusing commands, not reporting bad sectors. Grinding
+# further passes gains nothing and spends the drive's remaining alive time.
+# ---------------------------------------------------------------------------
+check_abort_pattern() {
+  local resc bad
+  resc="$(map_cpct rescued)"; bad="$(map_cpct bad-sector)"
+  (( resc == 0 )) || return 1
+  echo
+  echo "=========================================================================="
+  echo "STOPPING: 0% rescued - the drive returned NO data this pass."
+  echo "bad-sector is $((bad / 100)).$(printf '%02d' $((bad % 100)))%, i.e. the drive is REFUSING COMMANDS"
+  echo "rather than reporting bad sectors. That is the ABRT signature, not media"
+  echo "defects: head/preamp failure or System-Area (firmware) corruption."
+  echo
+  echo "Not software-recoverable. Carving is impossible too - there is no readable"
+  echo "data to carve from. Confirm the classification:"
+  echo "  * UDMA_CRC_Error_Count = 0            -> cable exonerated"
+  echo "  * aborts in PIO as well as DMA        -> not a DMA-mode issue"
+  echo "  * same failure on a different port    -> not the port"
+  echo "Then refer to a lab (PC-3000 SA repair / donor firmware / head swap)."
+  echo "=========================================================================="
+  return 0
+}
+
+# A drive that goes offline mid-pass reports size 0. ddrescue then computes a
+# nonsense domain (non-tried: 9223 PB) and writes it over the LIVE mapfile -
+# destroying the resume state for everything rescued so far. Detect that and
+# restore the pre-pass copy.
+map_extent_sane() {
+  local ext
+  [[ -f "$MAP" ]] || return 0
+  ext="$(ddrescuelog -t "$MAP" 2>/dev/null | grep -oP 'mapfile extent:\s*\K[0-9]+ [kMGTP]?B' | head -1)"
+  [[ -n "$ext" ]] || return 1
+  case "$ext" in *PB*) return 1 ;; esac
+  return 0
+}
+
+restore_map_from_prepass() {
+  echo
+  echo "=========================================================================="
+  echo "MAPFILE CORRUPTED during this pass (extent came back absurd)."
+  echo "This happens when the drive drops off the bus mid-run: it then reports"
+  echo "size 0, and ddrescue writes a 9223 PB domain over the real mapfile."
+  echo "Restoring the copy taken before this pass - no rescued data is lost."
+  echo "=========================================================================="
+  cp -a "$MAP" "${MAP}.CORRUPT.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+  if [[ -f "${MAP}.prepass" ]]; then
+    cp "${MAP}.prepass" "$MAP" && echo "Restored from ${MAP}.prepass"
+  elif [[ -f "${MAP}.bak" ]]; then
+    cp "${MAP}.bak" "$MAP" && echo "Restored from ddrescue's own ${MAP}.bak"
+  else
+    echo "WARNING: no pre-pass copy available."
+  fi
+  ddrescuelog -t "$MAP" 2>/dev/null | sed 's/^/    /'
+}
+
+run_pass() {  # run_pass <label> <ddrescue-args...>
+  local label="$1"; shift
+  local damage_before base rc=0
+  verify_source_identity
+  temp_guard "before $label"
+  # snapshot the map so a mid-pass device disappearance cannot cost us the state
+  [[ -f "$MAP" ]] && cp "$MAP" "${MAP}.prepass" 2>/dev/null
+  damage_before="$(map_damage_cpct)"
+  base="$(awk '{printf "%.0f\n", $1}' /proc/uptime)"
+  echo
+  echo "=== ${label} ==="
+  echo "Running: sudo ddrescue ${COMMON_ARGS[*]} $* \"$SRC_DEV\" \"$IMG\" \"$MAP\""
+  sudo ddrescue "${COMMON_ARGS[@]}" "$@" "$SRC_DEV" "$IMG" "$MAP" || rc=$?
+  # An OPERATOR interrupt (Ctrl-C -> 130, or SIGINT/SIGTERM via signal) means
+  # "stop", not "move on to the next pass". Advancing would immediately put the
+  # drive back under load, which is the opposite of what the interrupt asked for.
+  if (( rc == 130 || rc == 2 )); then
+    echo
+    echo "${label} was INTERRUPTED (exit $rc). Stopping here rather than starting"
+    echo "the next pass. The mapfile is intact and the job is resumable with:"
+    echo "  ddimg --recovery-mode resume --resume \"$REC_DIR\" ..."
+    log_pass_summary "$label"
+    INTERRUPTED=1
+    return 0
+  fi
+  (( rc == 0 )) || echo "(ddrescue exited $rc - continuing to assess the mapfile)"
+  if ! map_extent_sane; then
+    restore_map_from_prepass
+    INTERRUPTED=1          # the drive is gone; do not start another pass
+    return 0
+  fi
+  log_pass_summary "$label"
+  maybe_repair_mapfile "$damage_before" "$base"
+}
+
+# -----------------------------
+# ddrescue passes
+# -----------------------------
+MAX_PASSES="${OPT_PASSES:-2}"   # validated at parse time
+INTERRUPTED=0
+
+run_pass "PASS 1" "${PASS1_ARGS[@]}"
+
+# ---------------------------------------------------------------------------
+# --carve: run photorec on the FINISHED IMAGE (never on the failing drive - a
+# carver does many random seeks, which is the worst thing to ask of dying media).
+#
+# photorec /cmd gotcha: only ONE ",<type>,enable" clause parses reliably.
+# Multiple silently carve nothing. Use one type, or "everything,enable".
+# ---------------------------------------------------------------------------
+run_carve() {
+  local outdir="$REC_DIR/carved" sel rc=0
+  [[ -s "$IMG" ]] || { echo "Skipping carve: no image at $IMG"; return 0; }
+  mkdir -p "$outdir" 2>/dev/null || sudo mkdir -p "$outdir"
+  if [[ "${OPT_CARVE,,}" == "all" ]]; then
+    sel="partition_none,fileopt,everything,enable,search"
+  else
+    sel="partition_none,fileopt,everything,disable,${OPT_CARVE},enable,search"
+  fi
+  echo
+  echo "=== CARVE (photorec) ==="
+  echo "  image : $IMG"
+  echo "  types : ${OPT_CARVE}"
+  echo "  out   : $outdir"
+  echo "Running: photorec /d $outdir/recup_dir /cmd $IMG $sel"
+  # photorec draws an ncurses UI even in /cmd mode; keep those escape codes out
+  # of the transcript and the notes by parking them in a log file.
+  local plog="$outdir/photorec.log"
+  sudo photorec /d "$outdir/recup_dir" /cmd "$IMG" "$sel" > "$plog" 2>&1 || rc=$?
+  (( rc == 0 )) || echo "(photorec exited $rc - see $plog)"
+  echo "(photorec output -> $plog)"
+  # photorec runs under sudo, so its output lands root-owned. Hand it back to the
+  # operator, or they cannot sort/copy their own recovered files without sudo.
+  sudo chown -R "$(id -u)":"$(id -g)" "$outdir" 2>/dev/null || true
+
+  # Size-triage: real photos/videos are usually >=100 KB; the small pile is
+  # thumbnails, icons and cache. Report both so the operator knows what is there.
+  local total big small
+  total=$(find "$outdir" -type f 2>/dev/null | wc -l)
+  big=$(find "$outdir" -type f -size +100k 2>/dev/null | wc -l)
+  small=$(( total - big ))
+  echo
+  echo "Carved: $total files  (>=100KB: $big, <100KB: $small - the small pile is"
+  echo "        usually thumbnails/icons/cache rather than real content)"
+  if (( total > 0 )); then
+    echo "Largest:"; find "$outdir" -type f -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -5 \
+      | awk -F'\t' '{printf "  %10.1f MB  %s\n", $1/1048576, $2}'
+  fi
+  { echo; echo "--- carve $(date '+%F %T') types=${OPT_CARVE} ---"
+    echo "output: $outdir"
+    echo "files: total=$total >=100KB=$big <100KB=$small"; } >> "$NOTES" 2>/dev/null || true
+}
+
+finish() {
+  [[ -n "$OPT_CARVE" ]] && run_carve
+  cleanup_loop
+  echo
+  echo "Recovery directory: $REC_DIR"
+  echo "Image:   $IMG"
+  echo "Mapfile: $MAP"
+  echo "Notes:   $NOTES"
+  if (( UNMOUNT_WHEN_DONE )) && ! (( USE_EXISTING_MOUNT )); then
+    sudo umount "$MNT" && echo "Unmounted $MNT"
+  elif ! (( NONINTERACTIVE )); then
+    read -rp "Unmount destination mountpoint $MNT (i.e., unmount $DST_PART)? (yes/NO): " UM2 || true
+    [[ "${UM2,,}" == "yes" ]] && { sudo umount "$MNT" && echo "Unmounted $MNT"; }
+  fi
+  echo "ddimg finished."
+  exit 0
+}
+
+(( INTERRUPTED )) && finish
+if (( ABORT_EXIT )) && check_abort_pattern; then finish; fi
+should_stop_for_threshold && finish
+(( MAX_PASSES >= 2 )) || { echo "Done after PASS 1 (--passes 1)."; finish; }
+
+if (( NONINTERACTIVE )); then
+  CONT="$RUN_PASS2_DEFAULT_PROMPT"
+  echo "PASS 1 complete. Run PASS 2? ${CONT}   [non-interactive]"
+else
+  read -rp "PASS 1 complete. Run PASS 2? (default: ${RUN_PASS2_DEFAULT_PROMPT^^}) [yes/NO]: " CONT || true
+  CONT="${CONT:-$RUN_PASS2_DEFAULT_PROMPT}"
+fi
+[[ "${CONT,,}" == "yes" ]] || { echo "Done after PASS 1."; finish; }
+
+run_pass "PASS 2" "${PASS2_ARGS[@]}"
+
+(( INTERRUPTED )) && finish
+should_stop_for_threshold && finish
 
 # PASS 3 only exists in some profiles
-if [[ ${#PASS3_ARGS[@]} -gt 0 ]]; then
-  echo
-  read -rp "PASS 2 complete. Run PASS 3 (direct I/O retries)? (default: ${RUN_PASS3_DEFAULT_PROMPT^^}) [yes/NO]: " CONT3
-  CONT3="${CONT3:-$RUN_PASS3_DEFAULT_PROMPT}"
+if [[ ${#PASS3_ARGS[@]} -gt 0 ]] && (( MAX_PASSES >= 3 )); then
+  if (( NONINTERACTIVE )); then
+    CONT3="$RUN_PASS3_DEFAULT_PROMPT"
+    echo "PASS 2 complete. Run PASS 3? ${CONT3}   [non-interactive]"
+  else
+    read -rp "PASS 2 complete. Run PASS 3 (direct I/O retries)? (default: ${RUN_PASS3_DEFAULT_PROMPT^^}) [yes/NO]: " CONT3 || true
+    CONT3="${CONT3:-$RUN_PASS3_DEFAULT_PROMPT}"
+  fi
   if [[ "${CONT3,,}" == "yes" ]]; then
-    echo
-    echo "=== PASS 3 ==="
-    echo "Running: sudo ddrescue ${COMMON_ARGS[*]} ${PASS3_ARGS[*]} \"$SRC_DEV\" \"$IMG\" \"$MAP\""
-    sudo ddrescue "${COMMON_ARGS[@]}" "${PASS3_ARGS[@]}" "$SRC_DEV" "$IMG" "$MAP"
+    run_pass "PASS 3" "${PASS3_ARGS[@]}"
   fi
 fi
 
 echo
 echo "All requested passes complete."
-echo "Recovery directory: $REC_DIR"
-echo "Image:   $IMG"
-echo "Mapfile: $MAP"
-echo "Notes:   $NOTES"
-
-# Optional: unmount
-read -rp "Unmount destination mountpoint $MNT (i.e., unmount $DST_PART)? (yes/NO): " UM2
-if [[ "${UM2,,}" == "yes" ]]; then
-  sudo umount "$MNT" && echo "Unmounted $MNT"
-fi
-
-echo "ddimg finished."
+finish
